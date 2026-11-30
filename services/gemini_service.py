@@ -548,3 +548,73 @@ def generate_research_plan(direction_dict, topic, related_papers_titles=None):
 規則：使用繁體中文，內容務實具體，避免空泛的口號。"""
 
     return call_gemini_json(prompt, ResearchPlan)
+
+
+# ===================== 反白即時 AI 提問服務（精簡字數 80~150 字） =====================
+def ask_about_selection(selected_text: str, question: str, topic: str = "", history: list = None) -> str:
+    """針對使用者在頁面上反白選取的文字，進行即時、精簡且切中要害的解答。
+    嚴格限制回答長度在 80~150 字之間（2~3 句話）。支援多輪對話上下文。"""
+    client = _get_client()
+
+    history_context = ""
+    if history and isinstance(history, list):
+        dialogue = []
+        for item in history[-4:]:  # 保留最近 2 輪對話
+            q = item.get("question", "").strip()
+            a = item.get("answer", "").strip()
+            if q and a:
+                dialogue.append(f"問：{q}\n答：{a}")
+        if dialogue:
+            history_context = "【先前對話紀錄】\n" + "\n".join(dialogue) + "\n\n"
+
+    topic_context = f"【研究主題】{topic}\n" if topic else ""
+    selected_context = f"【選取的論文或研究文字】\n{selected_text.strip()}\n" if selected_text else ""
+
+    prompt = f"""你是精闢、俐落的學術專題研究顧問。
+{topic_context}{selected_context}{history_context}【使用者的問題】
+{question.strip()}
+
+請以繁體中文給出精準解答，並嚴格遵守以下規則：
+1. 字數嚴格控制在 80 到 150 字以內（約 2 至 3 句話），切中核心，適合精巧卡片呈現。
+2. 直奔主題解答，嚴禁「好的」、「這是一個好問題」等任何無效客套話。
+3. 語言通俗白話但具學術精確性，若有專有名詞請以淺顯易懂的方式說明其意涵。"""
+
+    models = [GEMINI_MODEL]
+    if GEMINI_FALLBACK_MODEL and GEMINI_FALLBACK_MODEL != GEMINI_MODEL:
+        models.append(GEMINI_FALLBACK_MODEL)
+
+    for i, model in enumerate(models):
+        for attempt in range(1, MAX_ATTEMPTS + 1):
+            try:
+                config = types.GenerateContentConfig(
+                    max_output_tokens=300,
+                    temperature=0.7,
+                )
+                if GEMINI_THINKING_LEVEL:
+                    config.thinking_config = types.ThinkingConfig(thinking_level=GEMINI_THINKING_LEVEL)
+
+                resp = client.models.generate_content(
+                    model=model,
+                    contents=prompt,
+                    config=config,
+                )
+                text = resp.text.strip() if resp.text else ""
+                if text:
+                    return text
+            except errors.APIError as e:
+                code = getattr(e, "code", None)
+                if code in RETRY_CODES and attempt < MAX_ATTEMPTS:
+                    time.sleep(2)
+                    continue
+                if code == 429 and attempt < MAX_ATTEMPTS:
+                    time.sleep(3)
+                    continue
+                if i < len(models) - 1:
+                    break  # 嘗試下一個模型
+                raise GeminiError(f"AI 回應失敗（{code}），請稍後再試。")
+            except Exception as e:
+                if i < len(models) - 1:
+                    break
+                raise GeminiError(f"連線失敗：{e}")
+
+    raise GeminiError("AI 目前無法回應，請稍後再試。")

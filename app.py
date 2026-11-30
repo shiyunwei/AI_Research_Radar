@@ -20,6 +20,10 @@ from utils.network_graph import (
 from utils.report import build_markdown_report
 from utils.pdf_generator import build_pdf_report
 from utils.visualization import yearly_bar, category_bar, category_year_chart
+import importlib
+import utils.selection_assistant
+importlib.reload(utils.selection_assistant)
+from utils.selection_assistant import render_selection_qa_assistant
 from utils.storage import (
     save_history, load_history_list, get_history_item, delete_history_item,
     get_bookmarks, is_paper_bookmarked, toggle_paper_bookmark, remove_paper_bookmark,
@@ -956,6 +960,7 @@ if missing:
     st.stop()
 
 render_top_header()
+render_selection_qa_assistant(st.session_state.get("topic", ""))
 
 stage = st.session_state.stage
 if stage == "keywords" and st.session_state.kw is not None:
