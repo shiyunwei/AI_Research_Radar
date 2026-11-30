@@ -1,5 +1,6 @@
 # app.py  — AI Research Radar 網站主程式（Phase 7b）
 from datetime import datetime
+import pandas as pd
 import streamlit as st
 
 from config import get_missing_keys
@@ -12,6 +13,9 @@ from services.openalex_service import search_multi, fetch_year_counts, OpenAlexE
 from utils.data_processor import (
     yearly_counts, category_distribution, category_by_year,
     build_trend_facts, make_fact_statements, recommend_reading,
+)
+from utils.network_graph import (
+    build_citation_graph, build_thematic_graph, create_network_figure,
 )
 from utils.report import build_markdown_report
 from utils.pdf_generator import build_pdf_report
@@ -137,10 +141,75 @@ def render_paper_table(df, with_category=False):
     )
 
 
+# ---------- 頂部主標題導覽 ----------
+def render_top_header():
+    st.markdown(
+        """
+        <style>
+        .st-key-top_brand_home_link {
+            display: inline-block !important;
+            margin: 0 !important;
+            padding: 0 !important;
+        }
+        .st-key-top_brand_home_link button {
+            background: transparent !important;
+            background-color: transparent !important;
+            border: none !important;
+            border-color: transparent !important;
+            box-shadow: none !important;
+            outline: none !important;
+            padding: 0 !important;
+            margin: 0 !important;
+            cursor: pointer !important;
+            text-align: left !important;
+            display: inline-block !important;
+            min-height: 0 !important;
+            height: auto !important;
+        }
+        .st-key-top_brand_home_link button:hover {
+            background: transparent !important;
+            border: none !important;
+            box-shadow: none !important;
+        }
+        .st-key-top_brand_home_link button:focus,
+        .st-key-top_brand_home_link button:active {
+            background: transparent !important;
+            border: none !important;
+            box-shadow: none !important;
+            outline: none !important;
+        }
+        .st-key-top_brand_home_link button p,
+        .st-key-top_brand_home_link button span,
+        .st-key-top_brand_home_link button div {
+            font-size: 2.3rem !important;
+            font-weight: 750 !important;
+            color: var(--text-color, #0F172A) !important;
+            line-height: 1.25 !important;
+            margin: 0 !important;
+            padding: 0 !important;
+            transition: color 0.15s ease !important;
+        }
+        .st-key-top_brand_home_link button:hover p,
+        .st-key-top_brand_home_link button:hover span {
+            color: var(--primary-color, #2563EB) !important;
+        }
+        </style>
+        """,
+        unsafe_allow_html=True,
+    )
+
+    if st.button("📡 AI Research Radar", key="top_brand_home_link", help="點擊主標題返回搜尋首頁"):
+        go("home")
+
+    if st.session_state.stage == "home":
+        st.caption("Academic Research Exploration & Intelligence Platform")
+    else:
+        st.caption("學術研究雷達助手 ｜ 點擊上方主標題隨時回到搜尋頁")
+        st.divider()
+
+
 # ---------- 首頁 ----------
 def render_home():
-    st.title("📡 AI Research Radar")
-    st.caption("Academic Research Exploration & Intelligence Platform")
     st.write("輸入你感興趣的研究主題，系統會從 OpenAlex 搜尋真實的學術論文，"
              "協助你整理研究主題、了解趨勢，並探索值得進一步研究的問題。")
 
@@ -163,6 +232,9 @@ def render_home():
         except GeminiError as e:
             st.error(str(e))
             return
+        for k in list(st.session_state.keys()):
+            if k.startswith("pdf_") or k.startswith("plan_"):
+                del st.session_state[k]
         st.session_state.update(topic=topic, kw=kw, df=None, stats=None, analysis={})
         st.session_state.pop("queries_text", None)  # 換主題時重設搜尋詞輸入框
         go("keywords")
@@ -317,7 +389,7 @@ def render_trend_tab(a):
     fig1 = yearly_bar(yearly_counts(a["df"]), "樣本年度論文數", cy)
     if fig1 is not None:
         c1.plotly_chart(fig1, key="chart_sample")
-    fig2 = yearly_bar(a["full_counts"], "資料庫年度論文數", cy)
+    fig2 = yearly_bar(a.get("full_counts"), "資料庫年度論文數", cy)
     if fig2 is not None:
         c2.plotly_chart(fig2, key="chart_full")
         c2.caption(f"依第一組搜尋詞「{st.session_state.queries[0]}」統計")
@@ -351,6 +423,125 @@ def render_trend_tab(a):
         st.markdown(f"- {lim}")
 
 
+def render_network_tab(df, categories):
+    st.subheader("論文引用與關聯網絡分析")
+    st.caption("視覺化呈現本次檢索論文間的直接引用脈絡與學術主題相關性，協助識別關鍵文獻與跨領域聚類。")
+
+    if df is None or df.empty:
+        st.info("目前無論文資料可供繪製網絡圖。")
+        return
+
+    # 視圖模式選擇與篩選設定
+    col_mode, col_filter1, col_filter2 = st.columns([2, 1.2, 1.2])
+    with col_mode:
+        mode_choice = st.radio(
+            "網絡視圖模式",
+            options=["論文引用網絡 (Citation Network)", "主題與學術相關性 (Thematic Network)"],
+            horizontal=True,
+            key="network_mode_radio",
+        )
+    is_citation = "引用" in mode_choice
+    mode_key = "citation" if is_citation else "thematic"
+
+    max_c = int(df["cited_by_count"].max()) if not df.empty and pd.notna(df["cited_by_count"].max()) else 0
+
+    with col_filter1:
+        show_labels = st.checkbox("顯示論文簡短標題", value=False, key="net_show_labels")
+
+    with col_filter2:
+        if max_c > 0:
+            min_cites = st.slider(
+                "過濾最低被引次數",
+                min_value=0,
+                max_value=min(max_c, 50),
+                value=0,
+                step=1,
+                help="過濾掉全域引用次數較低的論文，專注核心代表著作",
+                key="net_min_cites",
+            )
+        else:
+            min_cites = 0
+
+    # 主題相關性模式下可額外調節關聯門檻
+    min_score = 1.5
+    if not is_citation:
+        with st.expander("進階網絡參數設定", expanded=False):
+            min_score = st.slider(
+                "主題關聯強度門檻",
+                min_value=1.0,
+                max_value=3.5,
+                value=1.5,
+                step=0.5,
+                help="數值越高，僅保留同時具備相同分類、共同學術概念或引用關係的緊密連線",
+                key="net_min_score",
+            )
+
+    # 建構圖表
+    with st.spinner("正在計算網絡拓撲與佈局..."):
+        if is_citation:
+            G, metrics = build_citation_graph(df, min_citations=min_cites)
+        else:
+            G, metrics = build_thematic_graph(df, min_score=min_score, min_citations=min_cites)
+
+    # 呈現關鍵指標卡片
+    m1, m2, m3, m4 = st.columns(4)
+    m1.metric("網絡論文節點", f"{metrics.get('total_nodes', 0)} 篇")
+    if is_citation:
+        m2.metric("內部互引連線", f"{metrics.get('total_edges', 0)} 條")
+        top_cites = metrics.get("top_paper_cites", 0)
+        m3.metric("群內最高被引", f"{top_cites} 次" if top_cites > 0 else "0 次")
+        m4.metric("學術聚類子群", f"{metrics.get('connected_components_count', 0)} 個")
+    else:
+        m2.metric("主題關聯連線", f"{metrics.get('total_edges', 0)} 條")
+        top_conns = metrics.get("top_paper_cites", 0)
+        m3.metric("最多關聯連線數", f"{top_conns} 條" if top_conns > 0 else "0 條")
+        m4.metric("主題聚類子群", f"{metrics.get('connected_components_count', 0)} 個")
+
+    # 繪製圖表
+    fig = create_network_figure(G, mode=mode_key, show_labels=show_labels, height=650)
+    st.plotly_chart(fig, use_container_width=True, key=f"plotly_net_{mode_key}_{min_cites}_{show_labels}")
+
+    # 互動提示與說明
+    if is_citation and metrics.get("total_edges", 0) == 0:
+        st.info("提示：本次檢索的論文可能年份較近或分屬不同研究視角，文獻間無直接引用關係。建議切換至「**主題與學術相關性**」視圖，可根據分類與學術主題檢視各篇文獻的群聚關係。")
+
+    with st.expander("網絡圖互動指南與關鍵文獻發現", expanded=False):
+        st.markdown(
+            """
+            **網絡圖判讀指南：**
+            - **節點大小（Node Size）**：反映論文在整體學術界的引用總數（Cited By Count），節點愈大代表該論文在學界被引次數愈高。
+            - **節點色彩（Node Color）**：依據 AI 分類的主題群組著色。可直接點擊右方／下方**圖例分類**，即時切換顯示或過濾該分類的論文。
+            - **連線意涵（Edges）**：
+              - **引用網絡模式**：連線帶有引用方向（A 引用 B），反映領域內知識傳承與基礎論文（Hub Paper）。
+              - **主題關聯模式**：連線權重綜合了共同 AI 分類、主要領域、次領域關鍵詞與直接引用，反映論文間的學術概念親疏度。
+            - **互動操作**：滑鼠懸停於節點可檢視標題、作者、年份與分類；支援滑鼠滾輪縮放與拖曳移動。
+            """
+        )
+
+        # 核心文獻排行榜
+        if G.number_of_nodes() > 0:
+            st.markdown("#### 本次網絡核心樞紐論文")
+            in_degrees = dict(G.in_degree()) if hasattr(G, "in_degree") else dict(G.degree())
+            sorted_nodes = sorted(
+                G.nodes(),
+                key=lambda n: (in_degrees.get(n, 0), G.nodes[n].get("cited_by_count", 0)),
+                reverse=True,
+            )[:5]
+
+            for idx, n in enumerate(sorted_nodes, start=1):
+                node_data = G.nodes[n]
+                deg = in_degrees.get(n, 0)
+                t = node_data.get("title", "未命名論文")
+                url = node_data.get("openalex_url", "")
+                link_text = f"[{t}]({url})" if url else t
+                deg_label = "群內被引" if is_citation else "關聯連線"
+                st.markdown(
+                    f"{idx}. **{link_text}** ({node_data.get('year', '')}) — "
+                    f"*{node_data.get('category', '')}* ｜ "
+                    f"**{deg_label}**：{deg} 次 ｜ 全域被引：{node_data.get('cited_by_count', 0)} 次"
+                )
+
+
 def render_item(item, index):
     with st.container(border=True):
         st.write(item["text"])
@@ -359,52 +550,60 @@ def render_item(item, index):
 
 
 # ---------- 彈出視窗：學期專案研究計畫 ----------
-@st.dialog("📋 學期專案研究計畫草案", width="large")
 def show_research_plan_dialog(d, topic, index=None):
     dir_name = d.get("name", "未命名方向")
-    cache_key = f"plan_{dir_name}"
-    if cache_key not in st.session_state:
-        paper_titles = []
-        if d.get("related_paper_titles"):
-            paper_titles = list(d["related_paper_titles"])
-        elif index and isinstance(index, dict):
-            for oid in d.get("paper_ids", []):
-                if oid in index and isinstance(index[oid], dict) and "title" in index[oid]:
-                    paper_titles.append(index[oid]["title"])
+    effective_topic = topic or d.get("topic") or st.session_state.get("topic") or dir_name
+    cache_key = f"plan_{effective_topic}_{dir_name}"
 
-        effective_topic = topic or d.get("topic") or dir_name
-        with st.spinner("AI 正在為此方向量身打造學期研究計畫，請稍候…"):
-            try:
-                plan = generate_research_plan(d, effective_topic, paper_titles)
-                st.session_state[cache_key] = plan
-            except GeminiError as e:
-                st.error(f"生成計畫失敗：{e}")
-                return
+    # 動態賦予每個方向唯一的對話框標題與元素 ID，徹底防止 Streamlit 重複使用前一個對話框的 DOM 殘留
+    @st.dialog(f"學期專案研究計畫草案 — {dir_name}", width="large")
+    def _render_dialog():
+        if cache_key not in st.session_state:
+            paper_titles = []
+            if d.get("related_paper_titles"):
+                paper_titles = list(d["related_paper_titles"])
+            elif index and isinstance(index, dict):
+                for oid in d.get("paper_ids", []):
+                    if oid in index and isinstance(index[oid], dict) and "title" in index[oid]:
+                        paper_titles.append(index[oid]["title"])
 
-    plan = st.session_state[cache_key]
-    st.markdown(f"### 🎯 {plan.title}")
-    st.info(f"**【研究背景與問題意識】**\n\n{plan.problem_statement}")
+            with st.spinner(f"AI 正在為此方向量身打造學期研究計畫，請稍候…"):
+                try:
+                    plan = generate_research_plan(d, effective_topic, paper_titles)
+                    st.session_state[cache_key] = plan
+                except GeminiError as e:
+                    st.error(f"生成計畫失敗：{e}")
+                    return
 
-    c1, c2 = st.columns(2)
-    with c1:
-        st.markdown("**🔍 核心研究假說 / 細化問題**")
-        for h in plan.hypotheses:
-            st.markdown(f"- {h}")
-    with c2:
-        st.markdown("**📊 資料蒐集與樣本規劃**")
-        st.write(plan.data_collection)
+        plan = st.session_state.get(cache_key)
+        if not plan:
+            return
 
-    st.markdown("**🔬 具體研究設計與實施步驟**")
-    for m in plan.methodology:
-        st.markdown(f"- {m}")
+        st.markdown(f"### {plan.title}")
+        st.info(f"**【研究背景與問題意識】**\n\n{plan.problem_statement}")
 
-    st.markdown("**⚠ 預期困難與因應對策**")
-    for c in plan.challenges_and_solutions:
-        st.markdown(f"- {c}")
+        c1, c2 = st.columns(2)
+        with c1:
+            st.markdown("**核心研究假說 / 細化問題**")
+            for h in plan.hypotheses:
+                st.markdown(f"- {h}")
+        with c2:
+            st.markdown("**資料蒐集與樣本規劃**")
+            st.write(plan.data_collection)
 
-    st.markdown("**📅 16 週專題進度規劃**")
-    for s in plan.semester_schedule:
-        st.markdown(f"- {s}")
+        st.markdown("**具體研究設計與實施步驟**")
+        for m in plan.methodology:
+            st.markdown(f"- {m}")
+
+        st.markdown("**預期困難與因應對策**")
+        for c in plan.challenges_and_solutions:
+            st.markdown(f"- {c}")
+
+        st.markdown("**16 週專題進度規劃**")
+        for s in plan.semester_schedule:
+            st.markdown(f"- {s}")
+
+    _render_dialog()
 
 
 def render_direction(d, index):
@@ -428,7 +627,7 @@ def render_direction(d, index):
                 toggle_direction_bookmark(d, st.session_state.topic, related_paper_titles=paper_titles)
                 st.rerun()
         with c_right:
-            if st.button("🚀 深入這個方向：生成學期研究計畫", key=f"btn_plan_{d['name']}", use_container_width=True):
+            if st.button("深入這個方向：生成學期研究計畫", key=f"btn_plan_{d['name']}", use_container_width=True):
                 show_research_plan_dialog(d, st.session_state.topic, index)
 
 
@@ -459,11 +658,34 @@ def render_directions_tab(a, index):
         render_direction(d, index)
 
 
-def render_sources_tab(a):
+def render_sources_and_reading_tab(a, reading):
+    st.subheader("推薦延伸閱讀")
+    st.caption("以下由程式依 OpenAlex 的引用次數與出版年份挑選，不經過 AI。"
+               "引用次數會隨時間累積，近期論文引用較少不代表品質較低。")
+    for title, key in (("高引用論文", "most_cited"), ("近期論文", "latest")):
+        st.markdown(f"#### {title}")
+        for p in reading[key]:
+            t = str(p["title"]).replace("[", "(").replace("]", ")")
+            col_info, col_act = st.columns([5, 1])
+            with col_info:
+                line = f"- ({p['year']}) [{t}]({p['openalex_url']})，引用 {p['cited_by_count']} 次"
+                if p["is_oa"] and isinstance(p.get("oa_url"), str):
+                    line += f"，[開放取用全文]({p['oa_url']})"
+                st.markdown(line)
+            with col_act:
+                oid = p.get("openalex_id", "")
+                is_bm = is_paper_bookmarked(oid)
+                lbl = "★ 已收藏" if is_bm else "☆ 收藏"
+                if st.button(lbl, key=f"bm_read_{key}_{oid}", use_container_width=True):
+                    toggle_paper_bookmark(p)
+                    st.rerun()
+
+    st.divider()
+    st.subheader("本次檢索論文清單")
     st.caption("以下是本次分析使用的全部論文，每篇都可以開啟 OpenAlex 或 DOI 連結查證。")
     render_paper_table(a["df"], with_category=True)
 
-    with st.expander("⭐ 快速收藏論文至收藏庫"):
+    with st.expander("快速收藏論文至收藏庫"):
         st.caption("可從本次分析的所有論文中選取並收藏：")
         df_papers = a["df"]
         paper_options = {
@@ -494,41 +716,19 @@ def render_sources_tab(a):
             f"「已支持」降級為推論 {e['downgraded_to_inference']} 則。")
 
 
-def render_reading_tab(reading):
-    st.caption("以下由程式依 OpenAlex 的引用次數與出版年份挑選，不經過 AI。"
-               "引用次數會隨時間累積，近期論文引用較少不代表品質較低。")
-    for title, key in (("高引用論文", "most_cited"), ("近期論文", "latest")):
-        st.subheader(title)
-        for p in reading[key]:
-            t = str(p["title"]).replace("[", "(").replace("]", ")")
-            col_info, col_act = st.columns([5, 1])
-            with col_info:
-                line = f"- ({p['year']}) [{t}]({p['openalex_url']})，引用 {p['cited_by_count']} 次"
-                if p["is_oa"] and isinstance(p.get("oa_url"), str):
-                    line += f"，[開放取用全文]({p['oa_url']})"
-                st.markdown(line)
-            with col_act:
-                oid = p.get("openalex_id", "")
-                is_bm = is_paper_bookmarked(oid)
-                lbl = "★ 已收藏" if is_bm else "☆ 收藏"
-                if st.button(lbl, key=f"bm_read_{key}_{oid}", use_container_width=True):
-                    toggle_paper_bookmark(p)
-                    st.rerun()
-
-
 def render_bookmarks_tab(index=None):
-    st.subheader("⭐ 個人研究主題與論文收藏庫")
+    st.subheader("★ 個人學術收藏庫")
     b = get_bookmarks()
     papers = b.get("papers", [])
     directions = b.get("directions", [])
 
     m1, m2 = st.columns(2)
-    m1.metric("已收藏論文數", len(papers))
-    m2.metric("已收藏研究方向", len(directions))
+    m1.metric("★ 已收藏論文數", len(papers))
+    m2.metric("★ 已收藏方向數", len(directions))
 
     if papers or directions:
         st.download_button(
-            "📥 下載個人收藏清單 (Markdown)",
+            "下載個人收藏清單 (Markdown)",
             data=export_bookmarks_markdown(),
             file_name=f"research_bookmarks_{datetime.now():%Y%m%d_%H%M}.md",
             mime="text/markdown",
@@ -536,7 +736,7 @@ def render_bookmarks_tab(index=None):
         )
 
     st.markdown("---")
-    st.markdown("### 📚 已收藏之學術論文")
+    st.markdown("### ★ 已收藏之學術論文")
     if not papers:
         st.caption("尚未收藏任何論文。可在「推薦延伸閱讀」或「論文清單」中點擊收藏。")
     else:
@@ -549,12 +749,12 @@ def render_bookmarks_tab(index=None):
                     oa_tag = " [開放全文]" if p.get("is_oa") else ""
                     st.caption(f"作者：{p.get('authors', '未知')} ｜ 被引次數：{p.get('cited_by_count', 0)} 次{oa_tag} ｜ 收藏於 {p.get('saved_at', '')}")
                 with col_del:
-                    if st.button("❌ 移除", key=f"del_bm_paper_{p.get('openalex_id')}", use_container_width=True):
+                    if st.button("移除", key=f"del_bm_paper_{p.get('openalex_id')}", use_container_width=True):
                         remove_paper_bookmark(p.get("openalex_id"))
                         st.rerun()
 
     st.markdown("---")
-    st.markdown("### 🎯 已收藏之研究構想與方向")
+    st.markdown("### ★ 已收藏之研究構想與方向")
     if not directions:
         st.caption("尚未收藏任何研究方向。可在「研究問題與方向」中點選收藏。")
     else:
@@ -571,16 +771,17 @@ def render_bookmarks_tab(index=None):
 
                 c_del, c_plan = st.columns([1, 2])
                 with c_del:
-                    if st.button("❌ 移除收藏", key=f"del_bm_dir_{d.get('name')}", use_container_width=True):
+                    if st.button("移除收藏", key=f"del_bm_dir_{d.get('name')}", use_container_width=True):
                         remove_direction_bookmark(d.get("name"))
                         st.rerun()
                 with c_plan:
-                    if st.button("🚀 深入這個方向：生成學期研究計畫", key=f"btn_bm_plan_{d.get('name')}", use_container_width=True):
-                        show_research_plan_dialog(d, d.get("topic", st.session_state.topic), index or {})
+                    if st.button("深入這個方向：生成學期研究計畫", key=f"btn_bm_plan_{d.get('name')}", use_container_width=True):
+                        topic_eff = d.get("topic", st.session_state.topic)
+                        show_research_plan_dialog(d, topic_eff, index or {})
 
 
 def render_bookmarks_page():
-    st.title("⭐ 個人學術收藏專頁")
+    st.title("★ 個人學術收藏專頁")
     if st.button("← 回到上一頁"):
         if st.session_state.df is not None and st.session_state.analysis:
             go("analysis")
@@ -597,8 +798,8 @@ def render_sidebar():
         st.caption("學術研究雷達助手")
         st.divider()
 
-        # 📜 歷史搜尋紀錄
-        st.subheader("📜 歷史研究紀錄")
+        # 歷史搜尋紀錄
+        st.subheader("歷史研究紀錄")
         history_items = load_history_list()
         if history_items:
             options = {item["id"]: item["label"] for item in history_items}
@@ -612,9 +813,12 @@ def render_sidebar():
             )
             c_load, c_del = st.columns([1, 1])
             with c_load:
-                if st.button("📂 載入紀錄", use_container_width=True):
+                if st.button("載入紀錄", use_container_width=True):
                     data = get_history_item(selected_id)
                     if data:
+                        for k in list(st.session_state.keys()):
+                            if k.startswith("pdf_") or k.startswith("plan_"):
+                                del st.session_state[k]
                         st.session_state.update(
                             topic=data["topic"],
                             kw=data["kw"],
@@ -629,7 +833,7 @@ def render_sidebar():
                         st.success(f"已載入：{data['topic']}")
                         st.rerun()
             with c_del:
-                if st.button("🗑️ 刪除", use_container_width=True):
+                if st.button("刪除", use_container_width=True):
                     delete_history_item(selected_id)
                     if "sidebar_history_select" in st.session_state:
                         del st.session_state["sidebar_history_select"]
@@ -639,21 +843,21 @@ def render_sidebar():
 
         st.divider()
 
-        # ⭐ 我的收藏庫概覽
-        st.subheader("⭐ 我的收藏庫")
+        # 我的收藏庫概覽
+        st.subheader("★ 我的收藏庫")
         b = get_bookmarks()
         n_papers = len(b.get("papers", []))
         n_dirs = len(b.get("directions", []))
-        st.write(f"- 📚 已收藏論文：**{n_papers}** 篇")
-        st.write(f"- 🎯 已收藏方向：**{n_dirs}** 個")
+        st.write(f"- ★ 已收藏論文：**{n_papers}** 篇")
+        st.write(f"- ★ 已收藏方向：**{n_dirs}** 個")
 
-        if st.button("🌟 開啟收藏庫專頁", use_container_width=True, key="sidebar_goto_bookmarks"):
+        if st.button("★ 開啟收藏庫專頁", use_container_width=True, key="sidebar_goto_bookmarks"):
             st.session_state.stage = "bookmarks"
             st.rerun()
 
         if n_papers > 0 or n_dirs > 0:
             st.download_button(
-                "📥 下載收藏清單 (.md)",
+                "下載收藏清單 (.md)",
                 data=export_bookmarks_markdown(),
                 file_name=f"academic_bookmarks_{datetime.now():%Y%m%d}.md",
                 mime="text/markdown",
@@ -663,7 +867,7 @@ def render_sidebar():
 
         st.divider()
         if st.session_state.stage != "home":
-            if st.button("🏠 回到探索首頁", use_container_width=True, key="sidebar_goto_home"):
+            if st.button("回到探索首頁", use_container_width=True, key="sidebar_goto_home"):
                 st.session_state.stage = "home"
                 st.rerun()
 
@@ -694,12 +898,12 @@ def render_analysis():
     b2.button("重新分析", on_click=reset_analysis, help="重新呼叫 AI，分類與內容可能略有不同", use_container_width=True)
     b3.button("重新開始", on_click=nav, args=("home",), use_container_width=True)
     with b4:
-        with st.popover("📥 下載分析報告", use_container_width=True):
+        with st.popover("下載分析報告", use_container_width=True):
             st.markdown("##### 選擇報告匯出格式")
             st.caption("請選擇您希望下載的檔案格式：")
 
             st.download_button(
-                "📝 下載 Markdown 報告 (.md)",
+                "下載 Markdown 報告 (.md)",
                 data=report,
                 file_name=f"research_radar_{datetime.now():%Y%m%d_%H%M}.md",
                 mime="text/markdown",
@@ -717,7 +921,7 @@ def render_analysis():
                     st.session_state.stats, a, reading
                 )
             st.download_button(
-                "📄 下載 PDF 報告 (.pdf)",
+                "下載 PDF 報告 (.pdf)",
                 data=st.session_state[pdf_key],
                 file_name=f"research_radar_{datetime.now():%Y%m%d_%H%M}.pdf",
                 mime="application/pdf",
@@ -725,8 +929,8 @@ def render_analysis():
             )
             st.caption("專業學術排版、分類卡片、趨勢表與可點擊論文超連結。")
 
-    tab1, tab2, tab3, tab4, tab5, tab6 = st.tabs(
-        ["研究主題分類", "研究趨勢", "研究問題與方向", "推薦延伸閱讀", "論文清單", "⭐ 我的收藏庫"])
+    tab1, tab2, tab3, tab4, tab5 = st.tabs(
+        ["研究主題分類", "研究趨勢", "研究問題與方向", "論文引用與網絡", "論文清單與延伸閱讀"])
     with tab1:
         render_categories_tab(a, index)
     with tab2:
@@ -734,11 +938,9 @@ def render_analysis():
     with tab3:
         render_directions_tab(a, index)
     with tab4:
-        render_reading_tab(reading)
+        render_network_tab(a["df"], a["categories"])
     with tab5:
-        render_sources_tab(a)
-    with tab6:
-        render_bookmarks_tab(index)
+        render_sources_and_reading_tab(a, reading)
 
     st.divider()
     st.caption("本頁的分類、推論與研究構想由生成式 AI 產生，可能有誤；論文資料來自 OpenAlex。"
@@ -752,6 +954,8 @@ missing = get_missing_keys()
 if missing:
     st.error("缺少設定：" + "、".join(missing) + "。請檢查 .env 檔案。")
     st.stop()
+
+render_top_header()
 
 stage = st.session_state.stage
 if stage == "keywords" and st.session_state.kw is not None:

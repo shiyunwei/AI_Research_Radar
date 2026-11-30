@@ -292,9 +292,9 @@ def export_bookmarks_markdown():
     """將收藏庫中的全部論文與方向匯出為 Markdown 格式。"""
     b = get_bookmarks()
     lines = [
-        f"# ⭐ 個人學術收藏清單（產出時間：{datetime.now():%Y-%m-%d %H:%M}）",
+        f"# 個人學術收藏清單（產出時間：{datetime.now():%Y-%m-%d %H:%M}）",
         "",
-        "## 📚 已收藏之學術論文",
+        "## 已收藏之學術論文",
         "",
     ]
     if not b.get("papers"):
@@ -309,7 +309,7 @@ def export_bookmarks_markdown():
 
     lines.extend([
         "",
-        "## 🎯 已收藏之研究構想與方向",
+        "## 已收藏之研究構想與方向",
         "",
     ])
     if not b.get("directions"):

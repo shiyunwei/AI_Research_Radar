@@ -10,7 +10,7 @@ import re
 COLUMNS = [
     "openalex_id", "title", "authors", "year", "abstract", "has_abstract",
     "doi", "openalex_url", "source_url", "cited_by_count",
-    "is_oa", "oa_url", "primary_topic", "topics",
+    "is_oa", "oa_url", "primary_topic", "topics", "referenced_works",
 ]
 
 
@@ -65,6 +65,7 @@ def parse_work(work):
         "oa_url": open_access.get("oa_url"),
         "primary_topic": primary_topic,
         "topics": "; ".join(topics),
+        "referenced_works": work.get("referenced_works") or [],
     }
 
 
